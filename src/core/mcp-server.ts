@@ -140,6 +140,10 @@ export class SshMcpServer {
    */
   public async run(): Promise<void> {
     const parsedArgs = CommandLineParser.parseArgs();
+    if (Object.values(parsedArgs.configs).some(config=>config.cnb) && parsedArgs.mcpTransport==="http"
+        && (!isLoopbackHost(parsedArgs.http.host) || !parsedArgs.http.token)) {
+      throw new Error("CNB MCP HTTP requires loopback binding and a bearer token; use stdio otherwise");
+    }
     this.sshManager.setConfig(parsedArgs.configs);
     this.registerShutdownHandlers(parsedArgs.mcpTransport);
 

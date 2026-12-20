@@ -1,0 +1,14 @@
+{
+  "cnb-current": {
+    "cnb": {
+      "repo": "organization/repository",
+      "branch": "main",
+      "autoWake": true,
+      "wakeTimeoutMs": 120000
+    },
+    "privateKey": "~/.ssh/id_rsa",
+    "allowedRemotePaths": [
+      "/workspace"
+    ]
+  }
+}

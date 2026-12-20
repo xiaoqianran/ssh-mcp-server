@@ -1,9 +1,19 @@
 import type { Algorithms } from "ssh2";
 
+export interface CnbWorkspaceConfig {
+  repo: string;
+  branch: string;
+  autoWake: boolean;
+  wakeTimeoutMs: number;
+  knownHostsFile?: string;
+}
+
 /**
  * SSH connection configuration interface
  */
 export interface SSHConfig {
+  cnb?: CnbWorkspaceConfig; // Dynamic, opt-in CNB workspace
+  hostKeyVerifier?: (key: Buffer) => boolean; // Internal verified host-key callback
   name?: string; // Connection name, optional, compatible with single connection
   host: string;
   port: number;

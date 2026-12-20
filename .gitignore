@@ -26,3 +26,9 @@ docs
 
 # codex
 .codex/
+
+cnb.local.json
+.env
+
+
+!package-lock.json

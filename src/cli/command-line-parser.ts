@@ -5,6 +5,7 @@ import path from "path";
 import os from "os";
 import { lookupSshConfig } from "../utils/ssh-config-parser.js";
 import { normalizeRemotePath as normalizeAbsoluteRemotePath } from "../utils/remote-path.js";
+import { normalizeCnb } from "../services/cnb-workspace.js";
 
 /**
  * Command line argument parser class
@@ -202,7 +203,7 @@ export class CommandLineParser {
         if (Array.isArray(fileConfig)) {
           // Array format: [{name: "dev", host: "...", ...}, ...]
           for (const config of fileConfig) {
-            if (!config.name || !config.host || !config.port || !config.username) {
+            if (!config.name || (!config.cnb && (!config.host || !config.port || !config.username))) {
               throw new Error("Each config in array must include name, host, port, username");
             }
             configMap[config.name] = this.normalizeConfig(config);
@@ -552,7 +553,14 @@ export class CommandLineParser {
    * @private
    */
   private static normalizeConfig(config: any): SSHConfig {
-    const port = typeof config.port === "number"
+    const cnb = normalizeCnb(config.cnb);
+    if (cnb && (config.proxy || config.socksProxy || config.password || config.tryKeyboard || config.transportMode === "shell")) {
+      throw new Error("CNB targets require direct public-key SSH exec mode");
+    }
+    if (cnb && !config.privateKey && !config.agent) {
+      throw new Error("CNB targets require an explicit privateKey or agent");
+    }
+    const port = cnb ? 22 : typeof config.port === "number"
       ? config.port
       : parseInt(config.port, 10);
 
@@ -562,9 +570,10 @@ export class CommandLineParser {
 
     return {
       name: config.name,
-      host: config.host,
+      ...(cnb ? {cnb} : {}),
+      host: cnb ? cnb.repo + ":" + cnb.branch : config.host,
       port,
-      username: config.username || config.user,
+      username: cnb ? "CNB (dynamic)" : config.username || config.user,
       password: config.password,
       privateKey: config.privateKey
         ? this.normalizeLocalPath(String(config.privateKey))

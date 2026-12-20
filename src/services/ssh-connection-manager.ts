@@ -9,6 +9,7 @@ import { Logger } from "../utils/logger.js";
 import { collectSystemStatus } from "../utils/status-collector.js";
 import { ToolError } from "../utils/tool-error.js";
 import { shellQuote } from "../utils/shell.js";
+import { CnbApi, getCnbToken, knownHostVerifier, resolveCnbAndConnect } from "./cnb-workspace.js";
 import {
   assertValidJobId,
   buildJobKillScript,
@@ -33,6 +34,7 @@ const require = createRequire(import.meta.url);
 type RunCommandOptions = {
   timeout?: number;
   prevalidatedInternalCommand?: boolean;
+  allowCnbWake?: boolean;
 };
 
 type LocalPathPurpose = "read" | "write";
@@ -273,6 +275,13 @@ export class SSHConnectionManager {
     configs: SshConnectionConfigMap,
     defaultName?: string,
   ): void {
+    const targets = new Set<string>();
+    for (const config of Object.values(configs)) {
+      if (!config.cnb) continue;
+      const key = JSON.stringify([config.cnb.repo, config.cnb.branch]);
+      if (targets.has(key)) throw new Error("Duplicate CNB repository/branch target");
+      targets.add(key);
+    }
     this.disconnect();
 
     this.commandWhitelistRegexes.clear();
@@ -312,7 +321,8 @@ export class SSHConnectionManager {
    * Batch connect all configured SSH connections
    */
   public async connectAll(): Promise<void> {
-    const names = Object.keys(this.configs);
+    // --pre-connect must never cause cloud resources to start.
+    const names = Object.keys(this.configs).filter(name => !this.configs[name].cnb);
     const results = await Promise.allSettled(
       names.map((name) => this.connect(name)),
     );
@@ -346,7 +356,7 @@ export class SSHConnectionManager {
   /**
    * Connect to SSH with specified name
    */
-  public async connect(name?: string): Promise<void> {
+  public async connect(name?: string, allowCnbWake: boolean = true): Promise<void> {
     const key = name || this.defaultName;
     if (this.hasUsableConnection(key)) {
       return;
@@ -359,7 +369,9 @@ export class SSHConnectionManager {
     }
 
     const config = this.getConfig(key);
-    const connectionPromise = this.connectWithKeyFallbacks(key, config);
+    const connectionPromise = config.cnb
+      ? this.connectCnb(key, config, allowCnbWake)
+      : this.connectWithKeyFallbacks(key, config);
 
     this.pendingConnections.set(key, connectionPromise);
 
@@ -371,6 +383,44 @@ export class SSHConnectionManager {
         this.pendingConnections.delete(key);
       }
     }
+  }
+
+  /** Resolve a CNB environment only when the pooled SSH connection is needed. */
+  private async connectCnb(key: string, config: SSHConfig, allowWake: boolean): Promise<void> {
+    const cnb = config.cnb!;
+    const api = new CnbApi(await getCnbToken());
+    await resolveCnbAndConnect(cnb, api, async (endpoint, remainingMs) => {
+      const hostKeyVerifier = await knownHostVerifier(endpoint, cnb.knownHostsFile);
+      // Never store the opaque gateway username in the public config/list-servers.
+      const resolved = { ...config, ...endpoint, hostKeyVerifier,
+        connectionTimeoutMs: Math.min(this.getConnectionTimeoutMs(config), remainingMs) };
+      try {
+        await this.connectWithKeyFallbacks(key, resolved);
+      } catch (error) {
+        if (error instanceof ToolError) {
+          throw new ToolError(error.code, error.message.split(endpoint.username).join("[CNB user]"), error.retriable);
+        }
+        throw new ToolError("SSH_CONNECTION_FAILED", "CNB SSH handshake failed", false);
+      }
+    }, allowWake);
+  }
+
+  public isCnbTarget(name: string): boolean {
+    return Object.hasOwn(this.configs, name) && Boolean(this.configs[name].cnb);
+  }
+
+  public hasCnbTargets(): boolean {
+    return Object.values(this.configs).some(config => Boolean(config.cnb));
+  }
+
+  public async cnbStatus(name: string) {
+    const c = this.getConfig(name).cnb;
+    if (!c) throw new ToolError("SSH_CONNECTION_FAILED", "Not a CNB target", false);
+    const api = new CnbApi(await getCnbToken());
+    const rows = await api.list(c, Date.now() + 30000);
+    return {repo:c.repo, branch:c.branch, autoWake:c.autoWake,
+      active:rows.filter(r=>r.status!=="closed").map(r=>r.status),
+      sshConnected:this.hasUsableConnection(name)};
   }
 
   /**
@@ -1518,10 +1568,10 @@ export class SSHConnectionManager {
     return new Client();
   }
 
-  private async ensureConnected(name?: string): Promise<Client> {
+  private async ensureConnected(name?: string, allowCnbWake: boolean = true): Promise<Client> {
     const key = name || this.defaultName;
     if (!this.hasUsableConnection(key)) {
-      await this.connect(key);
+      await this.connect(key, allowCnbWake);
     }
 
     const client = this.clients.get(key);
@@ -1718,6 +1768,7 @@ export class SSHConnectionManager {
       keepaliveCountMax:
         config.keepaliveCountMax || DEFAULT_KEEPALIVE_COUNT_MAX,
     };
+    if (config.hostKeyVerifier) sshConfig.hostVerifier = config.hostKeyVerifier;
     if (config.algorithms) {
       sshConfig.algorithms = config.algorithms;
     }
@@ -2115,6 +2166,8 @@ export class SSHConnectionManager {
     const message = await this.runJobScript(
       buildJobStartScript(jobId, cmdString, directory),
       name,
+      20000,
+      true,
     );
     return { jobId, message };
   }
@@ -2157,10 +2210,12 @@ export class SSHConnectionManager {
     script: string,
     name?: string,
     timeout: number = 20000,
+    allowCnbWake: boolean = false,
   ): Promise<string> {
     return this.runCommandInternal(script, undefined, name, {
       timeout,
       prevalidatedInternalCommand: true,
+      allowCnbWake,
     });
   }
 
@@ -2190,7 +2245,9 @@ export class SSHConnectionManager {
         ? this.getShellCommandTimeoutMs(config)
         : this.getCommandTimeoutMs(config));
     const connectionTimeoutMs = this.getConnectionTimeoutMs(config);
-    const client = await this.withTimeout(
+    // CNB has its own bounded wake deadline; the normal 30s SSH handshake
+    // timer must not cut off the cloud startup process.
+    const client = config.cnb ? await this.ensureConnected(name, options.allowCnbWake !== false) : await this.withTimeout(
       this.ensureConnected(name),
       connectionTimeoutMs,
       () => this.invalidateConnection(key),

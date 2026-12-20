@@ -5,6 +5,7 @@ import { registerUploadTool } from "./upload.js";
 import { registerDownloadTool } from "./download.js";
 import { registerListServersTool } from "./list-servers.js";
 import { registerFileIoTools } from "./file-io.js";
+import { registerCnbTools } from "./cnb.js";
 
 /**
  * Register all tools
@@ -17,4 +18,5 @@ export function registerAllTools(server: McpServer): void {
   registerDownloadTool(server);
   registerListServersTool(server);
   registerFileIoTools(server);
+  registerCnbTools(server);
 } 
