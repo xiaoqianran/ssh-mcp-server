@@ -2359,6 +2359,20 @@ describe('SSH Connection Manager', () => {
       return { sftp, tempDir };
     }
 
+    it('reuses one SFTP session across concurrent and sequential operations', async () => {
+      const { sftp } = setupMem();
+      let opens = 0;
+      const original = manager.openSftp.bind(manager);
+      manager.openSftp = (...args) => { opens++; return original(...args); };
+      await Promise.all(Array.from({length: 8}, (_, i) => manager.writeFile('/srv/p' + i, 'value' + i, {}, 'exec')));
+      const values = await Promise.all(Array.from({length: 8}, (_, i) => manager.readFile('/srv/p' + i, {}, 'exec')));
+      values.forEach((value, i) => assert.ok(value.endsWith('value' + i)));
+      assert.equal(opens, 1);
+      sftp.emit('close');
+      await manager.readFile('/srv/p0', {}, 'exec');
+      assert.equal(opens, 2);
+    });
+
     it('readFile 返回带范围头部的文本，并说明下一个偏移量以便分页', async () => {
       const { sftp } = setupMem();
       sftp.files.set('/srv/a.txt', Buffer.from('0123456789'));

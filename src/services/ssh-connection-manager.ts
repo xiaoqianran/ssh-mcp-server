@@ -240,6 +240,8 @@ function isAuthMethodAllowedByServer(
 export class SSHConnectionManager {
   private static instance: SSHConnectionManager;
   private clients: Map<string, Client> = new Map();
+  private sftpSessions = new Map<Client, { pending: Promise<SFTPWrapper>; users: number; timer?: NodeJS.Timeout; session?: SFTPWrapper }>();
+  private sftpOwners = new Map<SFTPWrapper, Client>();
   private configs: SshConnectionConfigMap = {};
   private connected: Map<string, boolean> = new Map();
   private statusCache: Map<string, ServerStatus> = new Map();
@@ -786,7 +788,7 @@ export class SSHConnectionManager {
     const client = await this.ensureConnected(name);
     const sftpTimeoutMs = this.getSftpTimeoutMs(config);
     const sftp = await this.withTimeout(
-      this.openSftp(client),
+      this.acquireSftp(client),
       sftpTimeoutMs,
       () => this.invalidateConnection(key),
       `SFTP open timed out after ${sftpTimeoutMs}ms`,
@@ -848,7 +850,7 @@ export class SSHConnectionManager {
         true,
       );
     } finally {
-      this.closeSftp(sftp);
+      this.releaseSftp(sftp);
     }
   }
 
@@ -875,7 +877,7 @@ export class SSHConnectionManager {
     const client = await this.ensureConnected(name);
     const sftpTimeoutMs = this.getSftpTimeoutMs(config);
     const sftp = await this.withTimeout(
-      this.openSftp(client),
+      this.acquireSftp(client),
       sftpTimeoutMs,
       () => this.invalidateConnection(key),
       `SFTP open timed out after ${sftpTimeoutMs}ms`,
@@ -963,7 +965,7 @@ export class SSHConnectionManager {
         true,
       );
     } finally {
-      this.closeSftp(sftp);
+      this.releaseSftp(sftp);
     }
   }
 
@@ -988,7 +990,7 @@ export class SSHConnectionManager {
     const client = await this.ensureConnected(name);
     const timeoutMs = this.getSftpTimeoutMs(config);
     const sftp = await this.withTimeout(
-      this.openSftp(client),
+      this.acquireSftp(client),
       timeoutMs,
       () => this.invalidateConnection(key),
       `SFTP open timed out after ${timeoutMs}ms`,
@@ -1071,7 +1073,7 @@ export class SSHConnectionManager {
         true,
       );
     } finally {
-      this.closeSftp(sftp);
+      this.releaseSftp(sftp);
     }
   }
 
@@ -1113,7 +1115,7 @@ export class SSHConnectionManager {
         true,
       );
     } finally {
-      this.closeSftp(sftp);
+      this.releaseSftp(sftp);
     }
   }
 
@@ -1203,7 +1205,7 @@ export class SSHConnectionManager {
         true,
       );
     } finally {
-      this.closeSftp(sftp);
+      this.releaseSftp(sftp);
     }
 
     for (const file of files) {
@@ -1297,6 +1299,65 @@ export class SSHConnectionManager {
     return `Directory downloaded: ${files.length} files to ${localDir}${
       skipped ? ` (${skipped} non-regular entries such as symlinks skipped)` : ""
     }`;
+  }
+
+  // Share one multiplexed channel per live SSH client, including pending opens.
+  private async acquireSftp(client: Client): Promise<SFTPWrapper> {
+    let entry = this.sftpSessions.get(client);
+    if (!entry) {
+      const pending = this.openSftp(client);
+      const created = { pending, users: 0 } as NonNullable<ReturnType<typeof this.sftpSessions.get>>;
+      this.sftpSessions.set(client, created);
+      pending.then(session => {
+        const forget = () => {
+          if (this.sftpSessions.get(client) === created) this.dropSftp(client);
+        };
+        session.on("error", forget);
+        session.once("close", forget);
+        session.once("end", forget);
+        if (this.sftpSessions.get(client) !== created) {
+          this.closeSftp(session);
+          return;
+        }
+        created.session = session;
+        this.sftpOwners.set(session, client);
+      }, () => {
+        if (this.sftpSessions.get(client) === created) this.dropSftp(client);
+      });
+      entry = created;
+    }
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = undefined;
+    entry.users++;
+    const session = await entry.pending;
+    if (this.sftpSessions.get(client) !== entry) {
+      throw new ToolError("SFTP_ERROR", "SFTP session closed during acquisition", true);
+    }
+    return session;
+  }
+
+  private releaseSftp(session: SFTPWrapper): void {
+    const client = this.sftpOwners.get(session);
+    if (!client) return;
+    const entry = this.sftpSessions.get(client);
+    if (!entry || entry.session !== session) return;
+    if (--entry.users === 0) {
+      entry.timer = setTimeout(() => {
+        if (this.sftpSessions.get(client) === entry && entry.users === 0) this.dropSftp(client);
+      }, 60_000);
+      entry.timer.unref();
+    }
+  }
+
+  private dropSftp(client: Client): void {
+    const entry = this.sftpSessions.get(client);
+    if (!entry) return;
+    this.sftpSessions.delete(client);
+    if (entry.timer) clearTimeout(entry.timer);
+    if (entry.session) {
+      this.sftpOwners.delete(entry.session);
+      this.closeSftp(entry.session);
+    }
   }
 
   private openSftp(client: Client): Promise<SFTPWrapper> {
@@ -1510,6 +1571,7 @@ export class SSHConnectionManager {
    * Disconnect SSH connection
    */
   public disconnect(): void {
+    for (const client of this.sftpSessions.keys()) this.dropSftp(client);
     for (const timeoutId of this.pendingStatusCollections.values()) {
       clearTimeout(timeoutId);
     }
@@ -3109,6 +3171,8 @@ export class SSHConnectionManager {
   }
 
   private clearConnectionState(key: string): void {
+    const client = this.clients.get(key);
+    if (client) this.dropSftp(client);
     const pendingStatusCollection = this.pendingStatusCollections.get(key);
     if (pendingStatusCollection) {
       clearTimeout(pendingStatusCollection);
